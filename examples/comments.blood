@@ -1,0 +1,8 @@
+namespace documented
+
+/// A tiny helper's standalone example.
+/// ```blood
+/// namespace docs
+/// fn square(x: u64) -> u64 { x * x }
+/// ```
+pub fn square(x: u64) -> u64 { x * x }
