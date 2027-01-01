@@ -19,8 +19,28 @@ jobs:
       - run: |
           bash scripts/build.sh
           "$BLOOD_BIN" test --offline --engine native core/fences_tests.blood
-          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s tests -p test_docgate.py -v
           python3 docgate.py --run-trusted README.md
         env:
           BLOOD_BIN: ${{ github.workspace }}/.toolchains/${{ matrix.blood }}/blood
           BLOOD_CC: /usr/bin/clang-19
+  compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y clang-19 lld-19
+      - run: |
+          bash scripts/bootstrap-linux.sh 0.0.29
+          bash scripts/bootstrap-linux.sh 0.0.30
+          bash scripts/build.sh
+          test -x "$DOCGATE_MATRIX_29"
+          test -x "$DOCGATE_MATRIX_30"
+          python3 -m unittest discover -s tests -p test_matrix.py -v
+        env:
+          BLOOD_BIN: ${{ github.workspace }}/.toolchains/0.0.30/blood
+          BLOOD_CC: /usr/bin/clang-19
+          DOCGATE_MATRIX_29: ${{ github.workspace }}/.toolchains/0.0.29/blood
+          DOCGATE_MATRIX_30: ${{ github.workspace }}/.toolchains/0.0.30/blood
