@@ -1,0 +1,26 @@
+name: DocGate CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        blood: ['0.0.29', '0.0.30']
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y clang-19 lld-19
+      - run: bash scripts/bootstrap-linux.sh "${{ matrix.blood }}"
+      - run: |
+          bash scripts/build.sh
+          "$BLOOD_BIN" test --offline --engine native core/fences_tests.blood
+          python3 -m unittest discover -s tests -v
+          python3 docgate.py --run-trusted README.md
+        env:
+          BLOOD_BIN: ${{ github.workspace }}/.toolchains/${{ matrix.blood }}/blood
+          BLOOD_CC: /usr/bin/clang-19
