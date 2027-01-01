@@ -1,0 +1,39 @@
+namespace docgate
+
+test "recognized modes are distinct" {
+    assert classify("blood") == 1u8
+    assert classify("blood,no_run") == 2u8
+    assert classify("blood run") == 3u8
+    assert classify("blood,test") == 4u8
+    assert classify("blood,ignore") == 5u8
+    assert classify("blood,typo") == 6u8
+    assert classify("bloodbath") == 0u8
+}
+
+test "long backtick and opening indentation" {
+    if parse_fence("  ````blood,no_run  ") is .Some(fence) {
+        assert fence.width == 4u64
+        assert fence.indent == 2u64
+        assert fence.marker == 96u8
+        assert fence.info == "blood,no_run"
+    } else { assert false }
+}
+
+test "tilde and no language" {
+    if parse_fence("~~~") is .Some(fence) {
+        assert fence.width == 3u64
+        assert fence.marker == 126u8
+        assert fence.indent == 0u64
+        assert fence.info == ""
+    } else { assert false }
+}
+
+test "reject two ticks and indented code" {
+    assert parse_fence("``blood") is .None
+    assert parse_fence("    ```blood") is .None
+    assert parse_fence("prefix ~~~blood") is .None
+}
+
+test "reject embedded backtick in opener" {
+    assert parse_fence("```blood`") is .None
+}

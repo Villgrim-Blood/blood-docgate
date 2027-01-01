@@ -1,0 +1,87 @@
+namespace docgate
+
+// The scanner emits only the line coordinates and modes. The launcher uses
+// those coordinates against the original, line-preserving document.
+struct Fence {
+    marker: u8
+    width: u64
+    indent: u64
+    info: str
+}
+
+fn parse_fence(line: str) -> Option<Fence> {
+    let indent = 0u64
+    for i in 0..line.len() {
+        if std.text.byte(line, i) != 32 { break }
+        indent += 1
+    }
+    if indent > 3 || indent == line.len() { return .None }
+    let marker = std.text.byte(line, indent)
+    if marker != 96 && marker != 126 { return .None }
+    let width = 0u64
+    for i in indent..line.len() {
+        if std.text.byte(line, i) != marker { break }
+        width += 1
+    }
+    if width < 3 { return .None }
+    let prefix = std.text.repeat(" ", indent)
+    prefix.push(std.text.repeat(if marker == 96 { "`" } else { "~" }, width))
+    let raw = std.text.strip_prefix(line, prefix) ?? ""
+    let info = std.text.trim(raw)
+    if marker == 96 && std.text.contains(info, "`") { return .None }
+    .Some(Fence { marker, width, indent, info: move info })
+}
+
+// 0 Other language; 1 check; 2 no_run; 3 run; 4 test; 5 ignore;
+// 6 unknown Blood tag (fail explicitly, never silently skip).
+fn classify(info: str) -> u8 {
+    if info == "blood" { return 1 }
+    if info == "blood,no_run" || info == "blood no_run" { return 2 }
+    if info == "blood,run" || info == "blood run" { return 3 }
+    if info == "blood,test" || info == "blood test" { return 4 }
+    if info == "blood,ignore" || info == "blood ignore" { return 5 }
+    if std.text.starts_with(info, "blood,") || std.text.starts_with(info, "blood ") || std.text.starts_with(info, "blood\t") { return 6 }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(524289)?.to_str()?
+    if input.len() > 524288 { return 2 }
+    let lines = std.text.split(input, "\n")
+    let open_width = 0u64
+    let open_marker = 0u8
+    let start = 0u64
+    let indent = 0u64
+    let kind = 0u8
+    let line_no = 0u64
+    let blocks = 0u64
+    for line in lines {
+        line_no += 1
+        if parse_fence(line) is .Some(fence) {
+            if open_width == 0 {
+                open_width = fence.width
+                open_marker = fence.marker
+                start = line_no
+                indent = fence.indent
+                kind = classify(fence.info)
+            } else if fence.marker == open_marker && fence.width >= open_width && fence.info == "" {
+                if kind > 0 {
+                    blocks += 1
+                    if blocks > 200 { return 2 }
+                    if kind == 6 {
+                        std.sys.Stdio.write_out("error\t${start}\tunknown-tag\n")?
+                    } else {
+                        std.sys.Stdio.write_out("block\t${start}\t${line_no}\t${indent}\t${kind}\n")?
+                    }
+                }
+                open_width = 0
+                kind = 0
+            }
+        }
+    }
+    if open_width > 0 && kind > 0 {
+        std.sys.Stdio.write_out("error\t${start}\tunclosed-blood-fence\n")?
+    }
+    std.sys.Stdio.write_out("end\n")?
+    0
+}
