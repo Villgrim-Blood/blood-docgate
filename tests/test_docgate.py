@@ -171,6 +171,8 @@ class DocGate(unittest.TestCase):
         fake.chmod(0o700)
         r = self.invoke(p, compiler=str(fake), expected=2)
         self.assertIn("unsupported Blood compiler", r["results"][0]["detail"])
+        empty = self.invoke(p, compiler="", expected=2)
+        self.assertIn("executable not found", empty["results"][0]["detail"])
 
     def test_output_limit(self):
         p = self.fixture("valid.md", "```blood\nnamespace x\n```\n")
