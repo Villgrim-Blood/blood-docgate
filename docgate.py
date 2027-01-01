@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 from dataclasses import dataclass
 import json
 import os
@@ -11,12 +12,13 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-VERSION = "0.1.0-rc.1"
+VERSION = "0.2.0-rc.1"
 SUPPORTED = {"0.0.29", "0.0.30"}
 PROJECT = Path(__file__).resolve().parent
 MAX_FILE = 512 * 1024
@@ -25,6 +27,7 @@ MAX_FILES = 1000
 MAX_BLOCKS = 200
 MAX_OUTPUT = 1024 * 1024
 MAX_DETAILS = 64 * 1024
+MAX_EXECUTABLE = 512 * 1024 * 1024
 MODES = {1: "check", 2: "no_run", 3: "run", 4: "test", 5: "ignore"}
 IGNORED_DIRS = {"build", "target", "node_modules", "vendor", "__pycache__"}
 MANIFEST = 'Package {\n name: "doc_example"\n src: "src"\n caps: [.Stdio]\n test_caps: [.Stdio]\n}\n'
@@ -165,7 +168,7 @@ def collect(paths: list[str]) -> list[Path]:
     return sorted(selected)
 
 
-def read_doc(path: Path) -> tuple[str, int]:
+def read_doc(path: Path) -> tuple[str, bytes]:
     with path.open("rb") as stream:
         data = stream.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
@@ -176,7 +179,7 @@ def read_doc(path: Path) -> tuple[str, int]:
         raise ToolError(f"invalid UTF-8: {path}") from exc
     if "\r" in value or "\0" in value:
         raise ToolError(f"bare CR or NUL not supported: {path}")
-    return value, len(data)
+    return value, data
 
 
 def groups(path: Path, value: str) -> list[Group]:
@@ -316,16 +319,20 @@ def check_block(block: Block, compiler: str, trusted_run: bool, timeout: float, 
             rc, stdout, stderr = execute(args + ["--json", "check", "--offline", rel], directory, timeout, env_root=temp_root)
             try:
                 report = json.loads(stdout)
-                if not isinstance(report, dict) or type(report.get("ok")) is not bool:
+                if not isinstance(report, dict) or report.get("route") != "query-v2" or type(report.get("ok")) is not bool:
                     raise ValueError
                 diagnostics = report.get("diagnostics", [])
                 if not isinstance(diagnostics, list) or any(not isinstance(d, str) for d in diagnostics):
                     raise ValueError
             except (json.JSONDecodeError, ValueError):
                 return done("error", f"invalid compiler check report (exit {rc})\n{stdout}\n{stderr}")
-            if rc != 0 or not report["ok"]:
-                detail = "\n".join(diagnostics) or str(report.get("message", "compiler rejected snippet"))
-                return done("failed", remap(detail + ("\n" + stderr if stderr else ""), block, directory, filename))
+            if rc not in {0, 1} or (rc == 0) != report["ok"]:
+                return done("error", f"inconsistent compiler verdict (exit {rc}, ok={report['ok']})\n{stdout}\n{stderr}")
+            if not report["ok"]:
+                detail = "\n".join(diagnostics) or str(report.get("message", "compiler rejected snippet without diagnostics"))
+                # A compiler invocation/manifest refusal is not evidence of source drift.
+                status = "failed" if diagnostics and not report.get("error") else "error"
+                return done(status, remap(detail + ("\n" + stderr if stderr else ""), block, directory, filename))
             if block.mode == "test" and not trusted_run:
                 return done("deferred", "check passed, but test bodies require --run-trusted")
             if block.mode in {"run", "test"} and trusted_run:
@@ -346,10 +353,234 @@ def check_block(block: Block, compiler: str, trusted_run: bool, timeout: float, 
             return done("error", str(exc))
 
 
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def capture_snapshot(core: str, paths: list[Path], context: list[tuple[Path, bytes]],
+                     work: Path, timeout: float) -> tuple[list[Block], list[dict], dict]:
+    """Read each document once; every matrix lane uses these exact extracted blocks."""
+    selected: list[Block] = []
+    failures: list[dict] = []
+    documents = []
+    total_bytes = 0
+    for path in paths:
+        value, raw = read_doc(path)
+        total_bytes += len(raw)
+        if total_bytes > MAX_TOTAL_BYTES:
+            raise ToolError("total document size exceeds 16 MiB; select a smaller scope")
+        display = os.path.relpath(path)
+        documents.append({"path": display, "sha256": sha256(raw)})
+        for group in groups(path, value):
+            blocks, errors = scan(core, display, group, work, timeout)
+            failures.extend(errors)
+            selected.extend(blocks)
+            if len(selected) + len(failures) > MAX_BLOCKS:
+                raise ToolError("more than 200 Blood fences; select a smaller scope")
+    # Hash path names and exact file bytes (including line endings) for provenance.
+    # This identifies the input snapshot, not its author or authenticity.
+    inputs = {"documents": documents, "context": [
+        {"path": path.as_posix(), "sha256": sha256(data)} for path, data in context]}
+    manifest = json.dumps(inputs, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    return selected, failures, {
+        "sha256": sha256(manifest),
+        "document_count": len(documents),
+        "context_files": len(context),
+    }
+
+
+@dataclass(frozen=True)
+class Toolchain:
+    version: str
+    executable: str
+    sha256: str
+    banner: str = ""
+
+
+def executable_digest(path: str) -> str:
+    """Record a local executable's identity and reject change while hashing."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_EXECUTABLE:
+                raise ToolError("compiler executable must be a regular file at most 512 MiB")
+            total = 0
+            while chunk := stream.read(1024 * 1024):
+                total += len(chunk)
+                if total > MAX_EXECUTABLE:
+                    raise ToolError("compiler executable exceeds 512 MiB")
+                digest.update(chunk)
+            after = os.fstat(stream.fileno())
+        current = os.stat(path)
+    except OSError as exc:
+        raise ToolError(f"could not read compiler executable: {exc}") from exc
+
+    def key(st: os.stat_result) -> tuple:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    if key(before) != key(after) or key(after) != key(current):
+        raise ToolError(f"compiler executable changed while hashing: {path}")
+    return digest.hexdigest()
+
+
+def parse_toolchains(specs: list[str]) -> list[Toolchain]:
+    if not 2 <= len(specs) <= len(SUPPORTED):
+        raise ToolError(f"--matrix requires 2 to {len(SUPPORTED)} explicit toolchain pairs")
+    toolchains: list[Toolchain] = []
+    labels: set[str] = set()
+    identities: set[tuple[int, int]] = set()
+    digests: set[str] = set()
+    for spec in specs:
+        label, sep, path = spec.partition("=")
+        if not sep or label not in SUPPORTED or not path or "/" not in path:
+            raise ToolError("matrix pair must be SUPPORTED_VERSION=EXPLICIT_PATH (absolute or relative with /)")
+        if label in labels:
+            raise ToolError(f"duplicate matrix version: {label}")
+        try:
+            resolved = str(Path(path).resolve(strict=True))
+            st = os.stat(resolved)
+        except (OSError, RuntimeError) as exc:
+            raise ToolError(f"matrix executable not found for {label}: {path}") from exc
+        if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
+            raise ToolError(f"matrix executable is not a regular executable file: {path}")
+        identity = (st.st_dev, st.st_ino)
+        if identity in identities:
+            raise ToolError("duplicate matrix executable (same file or link)")
+        digest = executable_digest(resolved)
+        if digest in digests:
+            raise ToolError("duplicate matrix executable content")
+        labels.add(label)
+        identities.add(identity)
+        digests.add(digest)
+        toolchains.append(Toolchain(label, resolved, digest))
+    return toolchains
+
+
+def verify_toolchain(tc: Toolchain, work: Path, timeout: float) -> Toolchain:
+    # Each version probe has its own temporary HOME and cache too.
+    with tempfile.TemporaryDirectory(prefix="version-", dir=work) as folder:
+        rc, version, stderr = execute([tc.executable, "--version"], Path(folder), timeout)
+    banner = version.strip()
+    match = re.fullmatch(r"blood (\d+\.\d+\.\d+)(?: [^\r\n]*)?", banner)
+    if rc or not match or match.group(1) != tc.version:
+        raise ToolError(f"matrix toolchain {tc.version} reports a different or invalid version: {limit_detail(banner + stderr)}")
+    if executable_digest(tc.executable) != tc.sha256:
+        raise ToolError(f"matrix executable changed during version validation: {tc.version}")
+    return Toolchain(tc.version, tc.executable, tc.sha256, banner)
+
+
+def matrix_status(checks: list[dict]) -> str:
+    statuses = {check["status"] for check in checks}
+    if statuses == {"checked"}:
+        return "compatible"
+    if statuses == {"failed"}:
+        return "rejected"
+    if statuses == {"deferred"}:
+        return "deferred"
+    if statuses == {"ignored"}:
+        return "ignored"
+    # Drift is a difference in actual compiler check disposition, not an
+    # infrastructure error or a comparison of two prose diagnostics.
+    if statuses <= {"checked", "failed", "deferred"} and "failed" in statuses and len(statuses) > 1:
+        return "drift"
+    return "error"
+
+
+def matrix_main(args: argparse.Namespace) -> int:
+    toolchains: list[Toolchain] = []
+    rows: list[dict] = []
+    tool_errors: list[str] = []
+    snapshot = None
+    try:
+        if sys.platform != "linux" or os.uname().machine != "x86_64":
+            raise ToolError("this release supports Linux x86_64 only")
+        plan = parse_toolchains(args.matrix)
+        core = executable(args.core)
+        paths = collect(args.paths or ["."])
+        context = load_context(args.context)
+        with tempfile.TemporaryDirectory(prefix="blood-docgate-matrix-") as folder:
+            work = Path(folder)
+            selected, failures, snapshot = capture_snapshot(core, paths, context, work, args.timeout)
+            # Complete the version preflight for all lanes before checking any block.
+            toolchains = [verify_toolchain(tc, work, args.timeout) for tc in plan]
+            for failure in failures:
+                rows.append({**failure, "status": "fence_failed", "code_sha256": None, "checks": []})
+            for block in selected:
+                checks = []
+                for tc in toolchains:
+                    check = check_block(block, tc.executable, False, args.timeout, work, context)
+                    checks.append({"version": tc.version, "status": check["status"], "detail": check["detail"]})
+                rows.append({
+                    "path": block.path, "line": block.line, "end_line": block.end_line,
+                    "mode": block.mode, "status": matrix_status(checks), "detail": "",
+                    "code_sha256": sha256(block.code.encode("utf-8")), "checks": checks,
+                })
+            # An executable swapped mid-run invalidates the comparison even
+            # if the collected lane results look compatible.
+            for tc in toolchains:
+                if executable_digest(tc.executable) != tc.sha256:
+                    raise ToolError(f"matrix executable changed during checks: {tc.version}")
+    except (ToolError, OSError) as exc:
+        tool_errors.append(limit_detail(str(exc)))
+        # A global failure, including executable replacement, invalidates the
+        # comparison. Preserve raw lane observations, but never label them compatible.
+        for row in rows:
+            if row["checks"]:
+                row["status"] = "error"
+                row["detail"] = "comparison invalidated by a tool-level error; lane observations are provisional"
+    rows.sort(key=lambda r: (r["path"], r["line"], r["status"]))
+    counts = {key: sum(row["status"] == key for row in rows) for key in
+              ("compatible", "drift", "rejected", "deferred", "ignored", "fence_failed", "error")}
+    no_verified_examples = counts["compatible"] == 0
+    gate_failure = (counts["drift"] or counts["rejected"] or counts["fence_failed"]
+                    or (counts["deferred"] and not args.allow_deferred)
+                    or (no_verified_examples and not args.allow_empty))
+    exit_code = 2 if tool_errors or counts["error"] else 1 if gate_failure else 0
+    report = {
+        "schema": "blood-docgate/matrix-v1", "version": VERSION,
+        "toolchains": [{"version": tc.version, "banner": tc.banner, "executable_sha256": tc.sha256}
+                       for tc in toolchains],
+        "snapshot": snapshot, "comparison_complete": not tool_errors and not counts["error"],
+        "allow_deferred": args.allow_deferred,
+        "allow_empty": args.allow_empty, "counts": counts, "no_verified_examples": no_verified_examples,
+        "results": rows, "tool_errors": tool_errors, "exit_code": exit_code,
+    }
+    if args.json:
+        print(json.dumps(report, ensure_ascii=True, indent=2))
+    else:
+        print("BloodDocGate compiler compatibility matrix (check-only; no snippet runs)")
+        for tc in toolchains:
+            print(safe_display(f"  {tc.version}: {tc.banner} sha256={tc.sha256}"))
+        if snapshot:
+            print(f"Snapshot: {snapshot['sha256']} ({snapshot['document_count']} documents, {snapshot['context_files']} context files)")
+        for row in rows:
+            lanes = " | ".join(f"{check['version']} {check['status']}" for check in row["checks"])
+            print(safe_display(f"{row['path']}:{row['line']}: {row['status'].upper()} [{row['mode']}] {lanes}".rstrip()))
+            if row["detail"]:
+                print(safe_display(row["detail"]))
+            for check in row["checks"]:
+                if check["status"] in {"failed", "error", "deferred"} and check["detail"]:
+                    print(safe_display(f"  {check['version']}: {check['detail']}"))
+        for error in tool_errors:
+            print(safe_display(f"ERROR: {error}"))
+        print("  ".join(f"{key}={count}" for key, count in counts.items() if count) or "no examples")
+        if counts["deferred"] and not args.allow_deferred:
+            print("Deferred test fences fail the matrix gate; --allow-deferred explicitly excludes them.")
+        if no_verified_examples and not args.allow_empty:
+            print("No compatible verified examples; --allow-empty is only for intentional empty scopes.")
+    return exit_code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", help="Markdown or Blood files/directories (defaults to current directory)")
-    parser.add_argument("--compiler", default=os.environ.get("BLOOD_BIN", "blood"), help="trusted Blood binary")
+    parser.add_argument("--compiler", help="trusted Blood binary (default: BLOOD_BIN or blood on PATH)")
+    parser.add_argument("--matrix", action="append", metavar="VERSION=PATH",
+                        help="check-only compatibility matrix; repeat with distinct pinned compiler executables")
+    parser.add_argument("--allow-deferred", action="store_true",
+                        help="matrix only: permit deliberately unexecuted test fences")
     parser.add_argument("--core", default=str(PROJECT / "build" / "docgate-core"), help=argparse.SUPPRESS)
     parser.add_argument("--context", metavar="SOURCE_DIR", help="typecheck against copied dependency-free Blood sources")
     parser.add_argument("--run-trusted", action="store_true", help="execute only explicit run/test fences from trusted docs")
@@ -365,6 +596,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--context is supported in check-only mode")
     if args.list and args.run_trusted:
         parser.error("--list and --run-trusted are mutually exclusive")
+    if args.matrix is not None:
+        if args.compiler is not None or args.list or args.run_trusted:
+            parser.error("--matrix cannot be combined with --compiler, --list or --run-trusted")
+        return matrix_main(args)
+    if args.allow_deferred:
+        parser.error("--allow-deferred requires --matrix")
     results: list[dict] = []
     compiler_version: str | None = None
     context: list[tuple[Path, bytes]] = []
@@ -378,26 +615,14 @@ def main(argv: list[str] | None = None) -> int:
             work = Path(folder)
             compiler = None
             if not args.list:
-                compiler = executable(args.compiler)
+                compiler = executable(args.compiler if args.compiler is not None else os.environ.get("BLOOD_BIN", "blood"))
                 rc, version, stderr = execute([compiler, "--version"], work, args.timeout)
                 match = re.match(r"blood (\d+\.\d+\.\d+)(?:\s|$)", version.strip())
                 if rc or not match or match.group(1) not in SUPPORTED:
                     raise ToolError(f"unsupported Blood compiler: {version.strip()} {stderr.strip()}; expected 0.0.29 or 0.0.30")
                 compiler_version = version.strip()
-            total_bytes = 0
-            selected: list[Block] = []
-            for path in paths:
-                value, size = read_doc(path)
-                total_bytes += size
-                if total_bytes > MAX_TOTAL_BYTES:
-                    raise ToolError("total document size exceeds 16 MiB; select a smaller scope")
-                display = os.path.relpath(path)
-                for group in groups(path, value):
-                    blocks, failures = scan(core, display, group, work, args.timeout)
-                    results.extend(failures)
-                    selected.extend(blocks)
-                    if len(selected) + len(results) > MAX_BLOCKS:
-                        raise ToolError("more than 200 Blood fences; select a smaller scope")
+            selected, failures, _ = capture_snapshot(core, paths, context, work, args.timeout)
+            results.extend(failures)
             for block in selected:
                 if args.list:
                     status = "ignored" if block.mode == "ignore" else "planned"
