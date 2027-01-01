@@ -1,0 +1,6 @@
+Package {
+ name: "blood_docgate_core"
+ src: "core"
+ entry: "docgate.main"
+ caps: [.Stdio]
+}
